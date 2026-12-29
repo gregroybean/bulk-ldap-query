@@ -1,0 +1,705 @@
+<html>
+<head>
+<title>LDAP Query</title>
+<HTA:Application
+	ID="oApp"
+	ApplicationName="LDAP Query"
+	icon="Ldap-Query.ico"
+	Border="thick"
+	BorderStyle="normal"
+	Caption="yes"
+	ContextMenu="yes"
+	InnerBorder="yes"
+	MaximizeButton="no"
+	MinimizeButton="yes"
+	Navigable="no"
+	Scroll="no"
+	ScrollFlat="no"
+	Selection="no"
+	ShowInTaskbar="yes"
+	SingleInstance="yes"
+	SysMenu="yes"
+	Version="1.9.3"
+	WindowState="normal"
+/>
+
+<style type="text/css">
+body, table {
+	background-color:#6699ff;
+	font-family:Arial,Helvetica,sans-serif;
+	font-style:normal;
+	font-size:10pt;
+	color:#333333;
+};
+
+td {
+	padding:3px;
+};
+
+th {
+	padding:3px;
+	text-align:right;
+};
+</style>
+
+<script language="VBScript">
+'--------------------------------------------------------------------------------------------------
+' NAME     : LDAP QUERY
+' FILE     : Ldap-Query.hta
+' AUTHOR   : Greg Webb (greg.webb@gregroybean.com)
+' VERSION  : 1.9.3
+' DATE     : 28-Apr-2020
+' PURPOSE  : Reads input file and queries LDAP for selected attributes.
+' REVISIONS: 
+'   1.0   (16-Dec-13) - Created.
+'   1.1   (17-Dec-13) - Add selection for query environment.
+'                     - Remove selection for input text qualifier.
+'   1.2   (14-Jan-14) - Add auto detect key option.
+'                     - Add handler for no input delimiter.
+'                     - Add ability to use system/personal bind credentials.
+'   1.3   (28-Jan-14) - Add output file headers.
+'                     - Add ability to select all/deselect all attributes.
+'                     - Add record counter.
+'   1.4   (20-Feb-14) - Enhanced error handling.
+'   1.5   (27-Feb-14) - Ability to designate key attributes with an asterisk.
+'                     - Add button to select all key attributes.
+'                     - Add labels to cryptic sounding attributes.
+'   1.5.1 (14-Apr-14) - Minor enhancements.
+'   1.5.2 (21-Apr-14) - Update host names and system credentials.
+'   1.6   (12-May-14) - HTML code clean-up.
+'                     - Add memberOf attribute.
+'   1.7   (29-Sep-15) - Add record counter.
+'                     - Optimize code.
+'   1.7.1 (02-Oct-15) - Enable window resizing.
+'   1.7.2 (03-Oct-15) - Resize window based on screen DPI.
+'                     - Increase button size so button text is not truncated when using a 
+'                       higher DPI.
+'   1.8 (01-Sep-16)   - Disable Bind ID and Password when Use System ID is selected.
+'                     - Remove gmPersonId, gmSharepointGuid, gmOrgsIndirect, and gmOrgsSecondary 
+'                       attributes.
+'                     - Add gmUserAliases attribute.
+'                     - Update counter every 5 records to improve performance.
+'   1.9.2 (08-Apr-19) - Change Use System ID to Specify Bind ID.
+'                     - Add gmCompanyAssociation attribute.
+'                     - Change to use secure LDAP connection.
+'   1.9.3 (28-Apr-20) - Update hostnames for GPLD.
+'   1.x   (future)    - POTENTIAL FUTURE ENHANCEMENTS
+'                     - Do not process blank lines.
+'                     - Change Use System ID to Specify Bind ID.
+'                     - Bind once, not at every query.
+'                     - Improved text-qualifier handling.
+'                     - Only reset Bind ID field when required.
+'                     - Set wait state cursor.
+'--------------------------------------------------------------------------------------------------
+
+Option Explicit
+
+'--------------------------------------------------------------------------------------------------
+' CONSTANTS
+'--------------------------------------------------------------------------------------------------
+Const conAppName   = "LDAP Query"
+
+'--------------------------------------------------------------------------------------------------
+' FILE CONSTANTS
+'--------------------------------------------------------------------------------------------------
+Const ForReading         =  1
+Const ForWriting         =  2
+Const ForAppending       =  8
+Const TristateUseDefault = -2
+Const TristateTrue       = -1
+Const TristateFalse      =  0
+
+'--------------------------------------------------------------------------------------------------
+' CONNECTION CONSTANTS
+'--------------------------------------------------------------------------------------------------
+Const adStateClosed     = 0	 'The object is closed
+Const adStateOpen       = 1	 'The object is open
+Const adStateConnecting = 2	 'The object is connecting
+Const adStateExecuting 	= 4	 'The object is executing a command
+Const adStateFetching 	= 8	 'The rows of the object are being retrieved
+
+'--------------------------------------------------------------------------------------------------
+' GLOBAL OBJECTS
+'--------------------------------------------------------------------------------------------------
+Dim g_objShell  'WScript.Shell
+Dim g_objFSO    'Scripting.FileSystemObject
+Dim g_cnLDAP    'ADODB.Connection
+Dim g_rsLDAP    'ADODB.Recordset
+
+Set g_objShell = CreateObject("WScript.Shell")
+Set g_objFSO = CreateObject("Scripting.FileSystemObject")
+
+'--------------------------------------------------------------------------------------------------
+' GLOBAL VARIABLES
+'--------------------------------------------------------------------------------------------------
+Dim g_strMsg
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : SET WINDOW SIZE
+' PURPOSE: Resizes window based on inputs and adjusts based on screen DPI.
+' INPUT  : intWidth, intHeight
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub SetWindowSize(intWidth, intHeight)
+	Dim intDeviceXDPI, intLogicalXDPI, intScaleFactor
+
+	On Error Resume Next
+	
+	intDeviceXDPI = window.screen.deviceXDPI
+	intLogicalXDPI = window.screen.logicalXDPI
+	intScaleFactor = window.screen.deviceXDPI / 96
+	If intScaleFactor <> 1 Then
+		intWidth = Int((intWidth * intScaleFactor) + 0.5)
+		intHeight = Int((intHeight * intScaleFactor) + 0.5)
+	End If
+	
+	Call Err.Clear()
+	Call Self.ResizeTo(intWidth, intHeight)
+	If Err.Number Then Call Self.SetTimeout("Call SetWindowSize(" & intWidth & ", " & intHeight & ")", 250)
+End Sub
+Call SetWindowSize(835, 695)
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : PROCESS QUERY
+' PURPOSE: Process the LDAP query.
+' INPUT  : None
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub ProcessQuery()
+	Dim strLDAPServer, strLDAPDN, strADsPath, strFilter, strAttributes, arrAttributes, strScope
+	Dim strKeyValue, strQuery, strQueryKey
+	
+	Dim objInputFile, strInputFile, strInputRec, arrInputRec, strInputDelimiter
+	Dim objOutputFile, strOutputFile, strOutputRec, strOutputDelimiter, strOutputQualifier
+	Dim i, objItem, blnFirstRec, lngRecCount, lngRecCounter
+	
+	On Error Resume Next
+	
+	'----------------------------------------------------------------------------------------------
+	' INITIALIZATION
+	'----------------------------------------------------------------------------------------------
+	Document.GetElementByID("txtRecCounter").InnerHTML = ""
+	
+	If chkSysID.Disabled = True Or (chkSysID.Disabled = False And chkSysID.Checked = False) Then
+		If Trim(txtBindID.Value) = "" Or StrComp(txtBindID.Value, Split(lstHost.Value, "|", -1, vbTextCompare)(1), vbTextCompare) = 0 Then
+			g_strMsg = "You must enter a valid bind ID."
+			MsgBox g_strMsg, vbOKOnly + vbCritical, conAppName
+			Exit Sub
+		End If
+		If Trim(txtPassword.Value) = "" Then
+			g_strMsg = "You must enter a password."
+			MsgBox g_strMsg, vbOKOnly + vbCritical, conAppName
+			Exit Sub
+		End If
+	End If
+	
+	If txtInputFile.Value = "" Then
+		g_strMsg = "You must select an input file."
+		MsgBox g_strMsg, vbOKOnly + vbCritical, conAppName
+		Exit Sub
+	Else
+		strInputFile = txtInputFile.Value
+		strOutputFile = txtOutputFile.Value
+	End If
+	
+	strQueryKey = lstKey.Value
+	strInputDelimiter = lstInputDelimiter.Value
+	strOutputDelimiter = lstOutputDelimiter.Value
+	strOutputQualifier = lstOutputQualifier.Value
+	For Each objItem in lstAttributes.Options
+		If objItem.Selected Then
+			strAttributes = strAttributes & objItem.Value & ","
+		End If
+	Next
+	If strAttributes = "" Then
+		g_strMsg = "You must select at least one attribute."
+		MsgBox g_strMsg, vbOKOnly + vbCritical, conAppName
+		Exit Sub
+	Else
+		strAttributes = Left(strAttributes, Len(strAttributes)-1)
+		strAttributes = "ADsPath," & strAttributes
+		arrAttributes = Split(strAttributes, ",", -1, vbTextCompare)
+	End If
+	
+	'----------------------------------------------------------------------------------------------
+	' OPEN INPUT FILE
+	'----------------------------------------------------------------------------------------------
+	If g_objFSO.FileExists(strInputFile) = True Then
+		Set objInputFile = g_objFSO.OpenTextFile(strInputFile, ForReading)
+	Else
+		g_strMsg = "Unable to open input file."
+		MsgBox g_strMsg, vbOKOnly + vbCritical, conAppName
+	End If
+	
+	If g_objFSO.FileExists(strInputFile) = True Then
+		Set objInputFile = g_objFSO.OpenTextFile(strInputFile, ForReading)
+		lngRecCount = 0
+		Do Until objInputFile.AtEndOfStream
+			strInputRec = objInputFile.ReadLine
+			lngRecCount = lngRecCount + 1
+		Loop
+		strInputRec = ""
+		objInputFile.Close
+		Set objInputFile = Nothing
+		If chkHeaders.Checked Then
+			lngRecCount = lngRecCount - 1
+		End If
+		Set objInputFile = g_objFSO.OpenTextFile(strInputFile, ForReading)
+	Else
+		g_strMsg = "Unable to open input file."
+		MsgBox g_strMsg, vbOKOnly + vbCritical, conAppName
+	End If
+	
+	'----------------------------------------------------------------------------------------------
+	' OPEN OUTPUT FILE
+	'----------------------------------------------------------------------------------------------
+	Set objOutputFile = g_objFSO.OpenTextFile(strOutputFile, ForWriting, vbTrue)
+	
+	'----------------------------------------------------------------------------------------------
+	' CONNECT TO LDAP SERVER
+	'----------------------------------------------------------------------------------------------
+	'<LDAP://server/adsidn>;filter;attributes;scope
+	strLDAPServer = Split(lstHost.Value, "|", -1, vbTextCompare)(0)
+	strLDAPDN = "ou=People,dc=gm,dc=com"
+	strADsPath = "LDAP://" & strLDAPServer & "/" & strLDAPDN
+	'base    : Search only returns simply the object which was given as the search base (to check if the object exists)
+	'onelevel: Search only returns objects which are stored directly in the given search base container.
+	'subtree : Recursive search in the given search base container and all child containers therein.
+	strScope = "subtree"
+	Set g_cnLDAP = CreateObject("ADODB.Connection")
+	g_cnLDAP.Provider = "ADsDSOObject"
+	If chkSysID.Checked Then
+		If chkSysID.Disabled = True Then
+			g_cnLDAP.Properties("User ID") = txtBindID.Value
+			g_cnLDAP.Properties("Password") = txtPassword.Value
+		Else
+			g_cnLDAP.Properties("User ID") = Split(lstHost.Value, "|", -1, vbTextCompare)(2)
+			g_cnLDAP.Properties("Password") = Split(lstHost.Value, "|", -1, vbTextCompare)(3)
+		End If
+	Else
+		g_cnLDAP.Properties("User ID") = txtBindID.Value
+		g_cnLDAP.Properties("Password") = txtPassword.Value
+	End If
+	'g_cnLDAP.Properties("ADSI Flag") = 34
+	g_cnLDAP.Open "ADs Provider"
+	
+	'----------------------------------------------------------------------------------------------
+	' PROCESS INPUT FILE
+	'----------------------------------------------------------------------------------------------
+	blnFirstRec = True
+	lngRecCounter = 0
+	Do Until objInputFile.AtEndOfStream
+		strInputRec = objInputFile.ReadLine
+		If blnFirstRec And chkHeaders.Checked Then
+			'Do not count
+		Else
+			lngRecCounter = lngRecCounter + 1
+		End If
+		
+		strInputRec = Replace(strInputRec, """", "", 1, -1, vbTextCompare)
+		arrInputRec = Split(strInputRec, strInputDelimiter, -1, vbTextCompare)
+		strKeyValue = arrInputRec(0)
+		
+		'*** PROCESS HEADER ***
+		strOutputRec = ""
+		If blnFirstRec Then
+			If chkHeaders.Checked Then
+				For i = 0 To UBound(arrInputRec)
+					strOutputRec = strOutputRec & strOutputQualifier & arrInputRec(i) & strOutputQualifier & strOutputDelimiter
+				Next
+			Else
+				For i = 0 To UBound(arrInputRec)
+					strOutputRec = strOutputRec & strOutputQualifier & "Column_" & CStr(i+1) & strOutputQualifier & strOutputDelimiter
+				Next
+			End If
+			For i = 1 To UBound(arrAttributes)
+				strOutputRec = strOutputRec & strOutputQualifier & arrAttributes(i) & strOutputQualifier & strOutputDelimiter
+			Next
+			strOutputRec = Left(strOutputRec, Len(strOutputRec)-Len(strOutputDelimiter))
+			objOutputFile.WriteLine strOutputRec
+		End If
+		
+		'*** PROCESS QUERY ***
+		strOutputRec = ""
+		If blnFirstRec And chkHeaders.Checked Then
+			'Do not process
+		Else
+			If Trim(strKeyValue) = "" Then
+				For i = 0 To UBound(arrInputRec)
+					strOutputRec = strOutputRec & strOutputQualifier & arrInputRec(i) & strOutputQualifier & strOutputDelimiter
+				Next
+				For i = 0 To UBound(arrAttributes)
+					strOutputRec = strOutputRec & strOutputQualifier & "" & strOutputQualifier & strOutputDelimiter
+				Next
+				strOutputRec = Left(strOutputRec, Len(strOutputRec)-Len(strOutputDelimiter))
+				objOutputFile.WriteLine strOutputRec
+			Else
+				For i = 0 To UBound(arrInputRec)
+					strOutputRec = strOutputRec & strOutputQualifier & arrInputRec(i) & strOutputQualifier & strOutputDelimiter
+				Next
+				If lstKey.Value = "AUTO-DETECT" Then
+					If InStr(1, strKeyValue, "@", vbTextCompare) > 0 Then
+						strQueryKey = "mail"
+					ElseIf Len(strKeyValue) = 9 Then
+						strQueryKey = "gmUniqueIdentifier"
+					Else
+						strQueryKey = "uid"
+					End If
+				End If
+				strFilter = "(" & strQueryKey & "=" & strKeyValue & ")"
+				strQuery = "<" & strADsPath & ">;" & strFilter & ";" & strAttributes & ";" & strScope
+				Set g_rsLDAP = g_cnLDAP.Execute(strQuery)
+				If Err.Number <> 0 Then
+					HandleError
+					Exit Sub
+				End If
+				If Not (g_rsLDAP.EOF) Then
+					For i = 1 To UBound(arrAttributes)
+						strOutputRec = strOutputRec & strOutputQualifier & ConvertToString(g_rsLDAP(arrAttributes(i))) & strOutputQualifier & strOutputDelimiter
+					Next
+				Else
+					For i = 0 To UBound(arrAttributes)
+						strOutputRec = strOutputRec & strOutputQualifier & "" & strOutputQualifier & strOutputDelimiter
+					Next
+				End If
+				strOutputRec = Left(strOutputRec, Len(strOutputRec)-Len(strOutputDelimiter))
+				objOutputFile.WriteLine strOutputRec
+			End If
+			If lngRecCounter Mod 5 = 0 Then
+				Document.GetElementByID("txtRecCounter").InnerHTML = CStr(lngRecCounter) & " / " & CStr(lngRecCount)
+			End If
+			g_objShell.Run "%comspec% /C Echo.", 0, True
+		End If
+		If blnFirstRec Then
+			blnFirstRec = False
+		End If
+	Loop
+	
+	'----------------------------------------------------------------------------------------------
+	' FINALIZATION
+	'----------------------------------------------------------------------------------------------
+	Document.GetElementByID("txtRecCounter").InnerHTML = CStr(lngRecCounter) & " / " & CStr(lngRecCount)
+	
+	objInputFile.Close
+	Set objInputFile = Nothing
+	objOutputFile.Close
+	Set objOutputFile = Nothing
+	
+	If Not (g_rsLDAP Is Nothing) Then
+		If g_rsLDAP.State = adStateOpen Then g_rsLDAP.Close
+		Set g_rsLDAP = Nothing
+	End If
+	If Not (g_cnLDAP Is Nothing) Then
+		If g_cnLDAP.State = adStateOpen Then g_cnLDAP.Close
+		Set g_cnLDAP = Nothing
+	End If
+	
+	g_strMsg = "Query completed successfully."
+	MsgBox g_strMsg, vbOKOnly + vbInformation, conAppName
+End Sub
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : CONVERT TO STRING
+' PURPOSE: Convert array and null values to string.
+' INPUT  : varSource
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Function ConvertToString(varSource)
+	Dim varValue
+	
+	varValue = varSource
+	If IsNull(varValue) Then
+		ConvertToString = ""
+	ElseIf IsArray(varSource) Then
+		'ConvertToString = varValue(0)
+		ConvertToString = Join(varValue, "; ")
+	Else
+		ConvertToString = varValue
+	End If
+End Function
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : SET OUTPUT FILE
+' PURPOSE: Sets output file name based on selected input file.
+' INPUT  : None
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub SetOutputFile()
+	Dim strBaseName, strExtensionName, strPathName
+	
+	If txtInputFile.Value = "" Then
+		txtOutputFile.Value = ""
+	Else
+		strPathName = g_objFSO.GetParentFolderName(txtInputFile.Value)
+		strBaseName = g_objFSO.GetBaseName(txtInputFile.Value)
+		strExtensionName = g_objFSO.GetExtensionName(txtInputFile.Value)
+		txtOutputFile.Value = strPathName & "\" & strBaseName & "_Output." & strExtensionName
+	End If
+End Sub
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : OPEN OUTPUT FILE
+' PURPOSE: Open output file in default text file handler.
+' INPUT  : None
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub OpenOutputFile()
+	If txtOutputFile.Value <> "" Then
+		If g_objFSO.FileExists(txtOutputFile.Value) = True Then
+			g_objShell.Run("""" & txtOutputFile.Value & """")
+		Else
+			g_strMsg = "Output file does not exist."
+			MsgBox g_strMsg, vbOKOnly + vbCritical, conAppName
+		End If
+	End If
+End Sub
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : SET BIND OPTION
+' PURPOSE: Enable/disable Bind ID/Password fields based on state of Use Bind ID option.
+' INPUT  : None
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub SetBindOption()
+	If chkSysID.Checked Then
+		txtBindID.Disabled = True
+		txtPassword.Disabled = True
+	Else
+		txtBindID.Disabled = False
+		txtPassword.Disabled = False
+	End If
+End Sub
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : SET BIND ID
+' PURPOSE: Determine which credentials to use for LDAP bind ID.
+' INPUT  : None
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub SetBindID()
+	Dim arrHost
+	
+	arrHost = Split(lstHost.Value, "|", -1, vbTextCompare)
+	If arrHost(2) = "" Then
+		chkSysID.Checked = False
+		chkSysID.Disabled = True
+		txtBindID.Disabled = False
+		txtPassword.Disabled = False
+	Else
+		chkSysID.Checked = True
+		chkSysID.Disabled = False
+		txtBindID.Disabled = True
+		txtPassword.Disabled = True
+	End If
+	txtBindID.Value = arrHost(1)
+End Sub
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : LISTBOX SELECT
+' PURPOSE: Select or de-select all listbox values.
+' INPUT  : lstObject, blnSelect
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub ListboxSelect(lstObject, blnSelect)
+	Dim objItem
+	
+	For Each objItem in lstObject.Options
+		If blnSelect = True Then
+			objItem.Selected = True
+		Else
+			objItem.Selected = False
+		End If
+	Next
+End Sub
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : LISTBOX SELECT KEY ATTRIBUTES
+' PURPOSE: Select all key attributes as designated by an asterisk in their
+'          inner text values.
+' INPUT  : lstObject, blnSelect
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub ListboxSelectKeyAttributes(lstObject)
+	Dim objItem
+	
+	For Each objItem in lstObject.Options
+		If InStr(1, objItem.innerText, "*", vbTextCompare) > 0 Then
+			objItem.Selected = True
+		End If
+	Next
+End Sub
+
+'--------------------------------------------------------------------------------------------------
+' NAME   : HANDLE ERROR
+' PURPOSE: Displays formatted error message.
+' INPUT  : None
+' OUTPUT : None
+'--------------------------------------------------------------------------------------------------
+Sub HandleError()
+	MsgBox Err.Description, vbOKOnly + vbCritical, conAppName
+	'CStr(Err.Number)
+	'Err.Source
+	Err.Clear
+End Sub
+</script>
+</head>
+
+<body>
+<h2 style="text-align:center">LDAP Query</h2>
+<table border="0">
+	<col width="210"></col>
+	<col width="325"></col>
+	<col width="210"></col>
+	<tr>
+		<th>Environment:</th>
+		<td colspan="2">
+			<select id="lstHost" onChange="SetBindID()" style="width:325">
+				<option selected value="gpld2s.gm.com:636|uid=,ou=People,dc=gm,dc=com|uid=xxxxxx,ou=People,dc=gm,dc=com|<change to your production password>">GPLDv2 Production</option>
+				<option value="gpld2s.pp.gm.com:636|uid=,ou=People,dc=gm,dc=com|uid=xxxxxx,ou=People,dc=gm,dc=com|<change to your pre-production password>">GPLDv2 Pre-Production</option>
+			</select>
+		</td>
+	</tr>
+	
+	<tr>
+		<th>Bind ID:</th>
+		<td>
+			<input type="text" id="txtBindID" value="uid=,ou=People,dc=gm,dc=com" style="width:325" disabled />
+		</td>
+		<td>
+			<input type="checkbox" id="chkSysID" value="SysID" onClick="SetBindOption()" checked /> Use System ID
+		</td>
+	<tr/>
+	
+	<tr>
+		<th>Password:</th>
+		<td colspan="2">
+			<input type="password" id="txtPassword" style="width:325" disabled />
+		</td>
+	<tr/>
+	
+	<tr>
+		<th>Query Key:</th>
+		<td colspan="2">
+			<select id="lstKey" style="width:325">
+				<option selected value="AUTO-DETECT">Auto Detect</option>
+				<option value="mail">Email Address (mail)</option>
+				<option value="uid">GMID (uid)</option>
+				<option value="gmUniqueIdentifier">GMIN (gmUniqueIdentifier)</option>
+			</select>
+		</td>
+	</tr>
+	
+	<tr>
+		<th>Input Column Delimiter:</th>
+		<td>
+			<select id="lstInputDelimiter" style="width:325">
+				<option selected value="">None</option>
+				<option value=",">Comma</option>
+				<option value=";">Semicolon</option>
+				<option value="|">Pipe</option>
+				<option value="~">Tilde</option>
+				<option value="	">Tab</option>
+			</select>
+		</td>
+		<td>
+			<input type="checkbox" id="chkHeaders" value="Headers" /> Input File Has Headers
+		</td>
+	</tr>
+	
+	<tr>
+		<th>Input File:</th>
+		<td colspan="2">
+			<input type="file" id="txtInputFile" onChange="SetOutputFile()" style="width:605" />
+		</td>
+	<tr/>
+	
+	<tr>
+		<th>Output File:</th>
+		<td colspan="2">
+			<input type="text" id="txtOutputFile" readonly="true" style="width:523" />
+			<input type="button" id="btnOpen" value="Open" onClick="OpenOutputFile()" style="width:78" />
+		</td>
+	<tr/>
+	
+	<tr>
+		<th>Output Column Delimiter:</th>
+		<td colspan="2">
+			<select id="lstOutputDelimiter" style="width:325">
+				<option value=",">Comma</option>
+				<option value=";">Semicolon</option>
+				<option value="|">Pipe</option>
+				<option value="~">Tilde</option>
+				<option selected value="	">Tab</option>
+			</select>
+		</td>
+	</tr>
+	
+	<tr>
+		<th>Output Text Qualifier:</th>
+		<td colspan="2">
+			<select id="lstOutputQualifier" style="width:325">
+				<option selected value="">None</option>
+				<option value=""">Double Quotes</option>
+			</select>
+		</td>
+	</tr>
+	 
+	<tr>
+		<th style="vertical-align:top">Attributes:</th>
+		<td>
+			<select id="lstAttributes" size="15" multiple style="width:325">
+				<option value="uid">uid (GMID)*</option>
+				<option value="gmUniqueIdentifier">gmUniqueIdentifier (GMIN)*</option>
+				<option value="cn">cn (Full Name)*</option>
+				<option value="sn">sn (Last Name)</option>
+				<option value="givenName">givenName (First Name)</option>
+				<option value="initials">initials</option>
+				<option value="displayName">displayName</option>
+				<option value="gmPreferredName">gmPreferredName</option>
+				<option value="entryStatus">entryStatus*</option>
+				<option value="gmCompanyAssociation">gmCompanyAssociation*</option>
+				<option value="gmPersonType">gmPersonType*</option>
+				<option value="nonGmPersonType">nonGmPersonType*</option>
+				<option value="company">company</option>
+				<option value="gmContractorCompany">gmContractorCompany</option>
+				<option value="gmLocationRegion">gmLocationRegion</option>
+				<option value="region">region</option>
+				<option value="gmLocationCountry">gmLocationCountry*</option>
+				<option value="personSourceCountry">personSourceCountry*</option>
+				<option value="gmWorkAssignmentCountry">gmWorkAssignmentCountry*</option>
+				<option value="gmLocationState">gmLocationState</option>
+				<option value="gmLocationCity">gmLocationCity</option>
+				<option value="gmLocation">gmLocation</option>
+				<option value="gmLocationSiteId">gmLocationSiteId*</option>
+				<option value="gmLocationSiteName">gmLocationSiteName*</option>
+				<option value="gmLocationStructureName">gmLocationStructureName</option>
+				<option value="roomNumber">roomNumber</option>
+				<option value="gmDivision">gmDivision</option>
+				<option value="gmBusinessFunction">gmBusinessFunction</option>
+				<option value="gmDepartment">gmDepartment</option>
+				<option value="departmentDescription">departmentDescription</option>
+				<option value="mail">mail (Internet Email Address/Work e-mail)*</option>
+				<option value="gmLocale">gmLocale</option>
+				<option value="title">title</option>
+				<option value="memberOf">memberOf</option>
+			</select>
+		</td>
+		<td style="vertical-align:bottom">
+			<input type="button" id="btnSelectKey" value="Select Key Attributes" onClick="Call ListboxSelectKeyAttributes(lstAttributes)" style="width:165" /><br /><br />
+			<input type="button" id="btnSelectAll" value="Select All" onClick="Call ListboxSelect(lstAttributes,True)" style="width:165" /><br /><br />
+			<input type="button" id="btnDeselectAll" value="Deselect All" onClick="Call ListboxSelect(lstAttributes,False)" style="width:165" />
+		</td>
+	</tr>
+	
+	<tr>
+		<td><span id="txtRecCounter"></span></td>
+		<td>
+			<input type="button" id="btnQuery" value="Run Query" onClick="ProcessQuery()" style="width:95" />&nbsp;
+			<input type="button" id="btnReset" value="Reset" onClick="window.location.reload(true)" style="width:95" />&nbsp;
+			<input type="button" id="btnClose" value="Close" onClick="self.close()" style="width:95" />
+		</td>
+		<td style="text-align:right">v1.9.3</td>
+	</tr>
+</table>
+</body>
+</html>
